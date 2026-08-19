@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 # HTML instead of Markdown: user input can't break formatting or smuggle
 # links this way, as long as it's escaped before insertion (see below).
 bot = Bot(token=config.BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-dp = Dispatcher()  #MemoryStorage — restart loses all active conversations. Known limitation.
+dp = Dispatcher()  # MemoryStorage — restart loses all active conversations. Known limitation.
 
 # Accepts things like "+380991234567", "099 123 45 67", "(099) 123-45-67".
 PHONE_PATTERN = re.compile(r"^\+?[\d\s\-()]{7,20}$")
