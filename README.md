@@ -1,58 +1,112 @@
-# Telegram Order-Intake Bot
+# Telegram Lead Bot
 
-A Telegram bot that collects client orders through a step-by-step conversation (name → phone → request description) and automatically forwards each order to an administrator.
+A simple Telegram bot for collecting customer requests and sending them directly to an administrator.
 
-Built with **aiogram 3**, using an FSM (Finite State Machine) to drive the multi-step conversation. The bot-facing text is in Ukrainian, since it's meant for Ukrainian-speaking clients.
+The bot guides users through a short form: they enter their name, phone number and what they're interested in. Once completed, the request is forwarded to the admin in Telegram.
+
+I built this project to practice Python, asynchronous programming and working with the Telegram Bot API.
 
 ## Features
 
-- Step-by-step order form: name, phone, service/product description
-- Automatic admin notification for every new order
-- Input validation at every step — phone numbers are checked with a regex, non-text messages (photos, stickers, voice) are rejected with a clear prompt instead of crashing the bot
-- Rate limiting — protects the admin from being flooded with orders from a single account
-- Safe message formatting (HTML + escaping) — client-submitted text can't break message formatting or inject arbitrary links
-- Strict startup config validation — the bot fails immediately with a clear error if `.env` is missing or malformed, instead of failing later mid-conversation
+- Step-by-step form using FSM (aiogram 3)
+- Name, phone number and request validation
+- Automatic notifications to the administrator
+- `/start` to begin a new request
+- `/cancel` to cancel the current request
+- Rate limiting to prevent message spam
+- Handles non-text messages without crashing
+- HTML escaping for user-submitted data
+- Configuration loaded from environment variables
+- Logging and basic error handling
 
-## Stack
+## Tech Stack
 
 - Python 3.10+
-- [aiogram 3](https://docs.aiogram.dev/) — async framework for the Telegram Bot API
-- python-dotenv — loads configuration from `.env`
+- aiogram 3
+- python-dotenv
 
-## Setup
+## Project Structure
+
+```text
+telegram-lead-bot/
+├── config.py
+├── tg.py
+├── requirements.txt
+├── .env.example
+├── .gitignore
+└── README.md
+```
+
+## Getting Started
+
+### 1. Clone the repository
 
 ```bash
-git clone <repo-url>
-cd telegram-order-bot
+git clone https://github.com/Stillshad3/telegram-lead-bot.git
+cd telegram-lead-bot
+```
+
+### 2. Create a virtual environment
+
+```bash
+python -m venv .venv
+```
+
+Activate it:
+
+**Windows:**
+```bash
+.venv\Scripts\activate
+```
+
+**Linux / macOS:**
+```bash
+source .venv/bin/activate
+```
+
+### 3. Install dependencies
+
+```bash
 pip install -r requirements.txt
 ```
 
+### 4. Configure environment variables
+
 Create a `.env` file in the project root:
 
-```
-BOT_TOKEN=your_token_from_BotFather
+```env
+BOT_TOKEN=your_bot_token
 ADMIN_ID=your_telegram_id
 ```
 
-Get `BOT_TOKEN` from [@BotFather](https://t.me/BotFather). Get your `ADMIN_ID` (a numeric Telegram ID) from a bot like [@userinfobot](https://t.me/userinfobot).
+- `BOT_TOKEN` — get it from [@BotFather](https://t.me/BotFather).
+- `ADMIN_ID` — your numeric Telegram user ID.
 
-## Run
+### 5. Run the bot
 
 ```bash
 python tg.py
 ```
 
-## Project structure
+## How It Works
 
-```
-config.py   # loads and validates configuration from .env
-tg.py       # bot logic: FSM states, handlers, rate limiter
-```
+1. A user starts the bot with `/start`.
+2. The bot asks for their name.
+3. The user enters a phone number.
+4. The user describes the service or product they need.
+5. The bot sends the completed request to the administrator.
 
-## Known limitations
+Users can cancel the process at any time with `/cancel`.
 
-- FSM state is kept in-process (`MemoryStorage`) — restarting the bot resets any in-progress conversations. For production, swap in `RedisStorage`.
-- If delivery to the admin fails (e.g. network issue), the order isn't persisted anywhere else — the client is asked to retry.
-- Single admin (`ADMIN_ID`) — no way to route orders to multiple managers.
+## Current Limitations
 
-These are deliberate trade-offs for a small/learning project, not oversights.
+- Only one administrator is supported.
+- FSM data is stored in memory, so active conversations are lost when the bot restarts.
+- Requests are not stored in a database.
+- The bot needs to be running to receive and process messages.
+
+These limitations are acceptable for the current scope of the project. Persistent storage and request management could be added in future versions.
+
+## License
+
+This project is available for learning and personal use.
