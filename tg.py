@@ -1,36 +1,53 @@
+from __future__ import annotations
+
 import asyncio
 import html
 import logging
 import re
 import sys
 import time
-from typing import Any, Awaitable, Callable, Dict
+from typing import Any, Awaitable, Callable
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, types
 from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
-from aiogram.filters import CommandStart
+from aiogram.enums import ChatType, ParseMode
+from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import StatesGroup, State
+from aiogram.fsm.state import State, StatesGroup
 
 import config
 
+
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%H:%M:%S",
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger(__name__)
 
-# HTML instead of Markdown: user input can't break formatting or smuggle
-# links this way, as long as it's escaped before insertion (see below).
-bot = Bot(token=config.BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-dp = Dispatcher()  # MemoryStorage — restart loses all active conversations. Known limitation.
+bot = Bot(
+    token=config.BOT_TOKEN,
+    default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+)
 
-# Accepts things like "+380991234567", "099 123 45 67", "(099) 123-45-67".
-PHONE_PATTERN = re.compile(r"^\+?[\d\s\-()]{7,20}$")
+# FSM uses in-memory storage by default. Active forms are lost when the bot restarts.
+# Persistent storage can be added later if the project needs it.
+dp = Dispatcher()
 
-THROTTLE_SECONDS: float = 1.0
+MIN_NAME_LENGTH = 2
+MAX_NAME_LENGTH = 60
+MAX_PHONE_LENGTH = 30
+MIN_SERVICE_LENGTH = 5
+MAX_SERVICE_LENGTH = 800
+
+THROTTLE_SECONDS = 1.0
+THROTTLE_NOTICE_INTERVAL = 3.0
+THROTTLE_CLEANUP_INTERVAL = 256
+THROTTLE_EXPIRED_AFTER = 60.0
+
+# Allows common formats such as +380 99 123 45 67 and (099) 123-45-67.
+PHONE_PATTERN = re.compile(r"^\+?[0-9\s().-]+$")
 
 
 class OrderForm(StatesGroup):
@@ -40,78 +57,164 @@ class OrderForm(StatesGroup):
 
 
 class ThrottlingMiddleware(BaseMiddleware):
-    """Drops messages from a user that arrive faster than THROTTLE_SECONDS
-    apart, so one person can't flood the admin with rapid-fire orders."""
+    """Limits rapid messages in private chats without silently dropping them."""
 
-    def __init__(self, rate_limit: float = 1.0) -> None:
-        self.rate_limit: float = rate_limit
-        self._last_call: Dict[int, float] = {}
+    def __init__(self, rate_limit: float = THROTTLE_SECONDS) -> None:
+        if rate_limit <= 0:
+            raise ValueError("rate_limit must be greater than zero")
+
+        self.rate_limit = rate_limit
+        self._last_call: dict[int, float] = {}
+        self._last_notice: dict[int, float] = {}
+        self._event_count = 0
+
+    def _cleanup(self, now: float) -> None:
+        expired_before = now - THROTTLE_EXPIRED_AFTER
+
+        for user_id, timestamp in tuple(self._last_call.items()):
+            if timestamp < expired_before:
+                self._last_call.pop(user_id, None)
+
+        for user_id, timestamp in tuple(self._last_notice.items()):
+            if timestamp < expired_before:
+                self._last_notice.pop(user_id, None)
 
     async def __call__(
         self,
-        handler: Callable[[types.Message, Dict[str, Any]], Awaitable[Any]],
+        handler: Callable[[types.Message, dict[str, Any]], Awaitable[Any]],
         event: types.Message,
-        data: Dict[str, Any],
+        data: dict[str, Any],
     ) -> Any:
-        user_id: int = event.from_user.id
-        now: float = time.monotonic()
-        last: float = self._last_call.get(user_id, 0.0)
+        # Orders are accepted only in private chats. This also avoids processing
+        # messages sent on behalf of channels, which may not have from_user.
+        if event.chat.type != ChatType.PRIVATE or event.from_user is None:
+            return None
 
-        if now - last < self.rate_limit:
-            return  # silently drop; too soon since this user's last message
+        now = time.monotonic()
+        self._event_count += 1
+        if self._event_count % THROTTLE_CLEANUP_INTERVAL == 0:
+            self._cleanup(now)
+
+        user_id = event.from_user.id
+        last_call = self._last_call.get(user_id)
+
+        if last_call is not None and now - last_call < self.rate_limit:
+            last_notice = self._last_notice.get(user_id)
+            if last_notice is None or now - last_notice >= THROTTLE_NOTICE_INTERVAL:
+                self._last_notice[user_id] = now
+                try:
+                    await event.answer(
+                        "⏳ Будь ласка, зачекайте секунду перед наступним повідомленням."
+                    )
+                except TelegramAPIError:
+                    logger.debug(
+                        "Не вдалося надіслати повідомлення про обмеження частоти.",
+                        exc_info=True,
+                    )
+            return None
 
         self._last_call[user_id] = now
         return await handler(event, data)
 
 
+def normalize_name(value: str) -> str:
+    """Collapse repeated whitespace and remove leading/trailing spaces."""
+    return " ".join(value.split())
+
+
 def is_valid_phone(phone: str) -> bool:
     phone = phone.strip()
-    if not PHONE_PATTERN.match(phone):
+    if not phone or len(phone) > MAX_PHONE_LENGTH:
         return False
+
+    if not PHONE_PATTERN.fullmatch(phone):
+        return False
+
+    # Parentheses must be paired and the plus sign, when present, must be first.
+    opening_parentheses = phone.count("(")
+    closing_parentheses = phone.count(")")
+    if opening_parentheses != closing_parentheses or opening_parentheses > 1:
+        return False
+    if opening_parentheses and phone.index("(") > phone.index(")"):
+        return False
+
     digits_only = re.sub(r"\D", "", phone)
     return 7 <= len(digits_only) <= 15
 
 
-def user_display_name(user: types.User) -> str:
-    """Clickable, HTML-safe reference to the user. Falls back to a
-    tg://user?id= link when there's no @username, instead of '@скрыт'."""
-    name: str = html.escape(user.full_name)
+def user_display_name(user: types.User | None) -> str:
+    """Return an HTML-safe clickable reference to a Telegram user."""
+    if user is None:
+        return "Невідомий користувач"
+
+    name = html.escape(user.full_name, quote=True)
     if user.username:
-        return f'<a href="https://t.me/{html.escape(user.username)}">{name}</a>'
-    return f'<a href="tg://user?id={user.id}">{name}</a>'
+        url = html.escape(f"https://t.me/{user.username}", quote=True)
+    else:
+        url = f"tg://user?id={user.id}"
+
+    return f'<a href="{url}">{name}</a>'
 
 
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message, state: FSMContext) -> None:
     await state.clear()
 
-    if message.from_user.id == config.ADMIN_ID:
-        await message.answer("🤖 Ви увійшли як адміністратор. Сюди приходитимуть заявки від клієнтів!")
+    user = message.from_user
+    if user is None:
+        return
+
+    if user.id == config.ADMIN_ID:
+        await message.answer(
+            "🤖 Ви увійшли як адміністратор. Сюди приходитимуть заявки від клієнтів!"
+        )
         return
 
     await message.answer(
-        "👋 Привіт! Я бот-помічник. Давайте оформимо вашу заявку.\n\n✍️ Як до вас можна звертатись? Введіть ваше ім'я:"
+        "👋 Привіт! Я бот-помічник. Давайте оформимо вашу заявку.\n\n"
+        "✍️ Як до вас можна звертатись? Введіть ваше ім'я:"
     )
     await state.set_state(OrderForm.waiting_for_name)
 
 
+@dp.message(Command("cancel"))
+async def cancel_order(message: types.Message, state: FSMContext) -> None:
+    if await state.get_state() is None:
+        await message.answer(
+            "Зараз у вас немає активної заявки. Щоб почати, надішліть /start."
+        )
+        return
+
+    await state.clear()
+    await message.answer(
+        "❌ Оформлення заявки скасовано. Щоб почати знову, надішліть /start."
+    )
+
+
 @dp.message(OrderForm.waiting_for_name, F.text)
 async def process_name(message: types.Message, state: FSMContext) -> None:
-    await state.update_data(client_name=message.text.strip())
+    name = normalize_name(message.text or "")
+
+    if not MIN_NAME_LENGTH <= len(name) <= MAX_NAME_LENGTH:
+        await message.answer(
+            f"⚠️ Ім'я має містити від {MIN_NAME_LENGTH} до "
+            f"{MAX_NAME_LENGTH} символів. Спробуйте ще раз:"
+        )
+        return
+
+    await state.update_data(client_name=name)
     await message.answer("📞 Тепер введіть номер телефону для зв'язку:")
     await state.set_state(OrderForm.waiting_for_phone)
 
 
 @dp.message(OrderForm.waiting_for_name)
 async def process_name_invalid(message: types.Message) -> None:
-    # Without this, a photo/sticker/voice here would leave message.text = None
-    # and crash the next handler when it tries to .strip() it.
-    await message.answer("⚠️ Будь ласка, надішліть ваше ім'я текстовим повідомленням.")
+    await message.answer("⚠️ Будь ласка, надішліть ім'я текстовим повідомленням.")
 
 
 @dp.message(OrderForm.waiting_for_phone, F.text)
 async def process_phone(message: types.Message, state: FSMContext) -> None:
-    phone: str = message.text.strip()
+    phone = " ".join((message.text or "").split())
     if not is_valid_phone(phone):
         await message.answer(
             "⚠️ Це не схоже на номер телефону. Введіть номер у форматі, "
@@ -120,7 +223,10 @@ async def process_phone(message: types.Message, state: FSMContext) -> None:
         return
 
     await state.update_data(client_phone=phone)
-    await message.answer("💼 Яка послуга чи товар вас цікавить? Опишіть коротко ваш запит:")
+    await message.answer(
+        f"💼 Яка послуга чи товар вас цікавить? Опишіть запит "
+        f"(від {MIN_SERVICE_LENGTH} до {MAX_SERVICE_LENGTH} символів):"
+    )
     await state.set_state(OrderForm.waiting_for_service)
 
 
@@ -131,31 +237,74 @@ async def process_phone_invalid(message: types.Message) -> None:
 
 @dp.message(OrderForm.waiting_for_service, F.text)
 async def process_service(message: types.Message, state: FSMContext) -> None:
-    user_data: Dict[str, Any] = await state.get_data()
-    name: str = user_data.get("client_name")
-    phone: str = user_data.get("client_phone")
-    service: str = message.text.strip()
+    service = (message.text or "").strip()
+    if not MIN_SERVICE_LENGTH <= len(service) <= MAX_SERVICE_LENGTH:
+        await message.answer(
+            f"⚠️ Опис має містити від {MIN_SERVICE_LENGTH} до "
+            f"{MAX_SERVICE_LENGTH} символів. Спробуйте ще раз:"
+        )
+        return
 
-    order_text: str = (
+    user = message.from_user
+    if user is None:
+        logger.warning("Отримано заявку без відомостей про користувача.")
+        await state.clear()
+        await message.answer(
+            "⚠️ Не вдалося визначити ваш Telegram-акаунт. "
+            "Почніть оформлення з /start."
+        )
+        return
+
+    user_data = await state.get_data()
+    name = user_data.get("client_name")
+    phone = user_data.get("client_phone")
+
+    # Guard against incomplete or stale FSM data instead of failing during formatting.
+    if not isinstance(name, str) or not isinstance(phone, str):
+        logger.warning("Неповні дані заявки для Telegram user_id=%s.", user.id)
+        await state.clear()
+        await message.answer(
+            "⚠️ Дані заявки втрачено. Будь ласка, "
+            "почніть оформлення заново: /start."
+        )
+        return
+
+    order_text = (
         "🔥 <b>Нова заявка від клієнта!</b>\n\n"
-        f"👤 <b>Ім'я</b>: {html.escape(name)}\n"
-        f"📞 <b>Телефон</b>: {html.escape(phone)}\n"
-        f"💬 <b>Що цікавить</b>: {html.escape(service)}\n\n"
-        f"🔗 Клієнт: {user_display_name(message.from_user)}\n"
-        f"🆔 ID користувача: <code>{message.from_user.id}</code>"
+        f"👤 <b>Ім'я</b>: {html.escape(name, quote=True)}\n"
+        f"📞 <b>Телефон</b>: {html.escape(phone, quote=True)}\n"
+        f"💬 <b>Що цікавить</b>: {html.escape(service, quote=True)}\n\n"
+        f"🔗 Клієнт: {user_display_name(user)}\n"
+        f"🆔 ID користувача: <code>{user.id}</code>"
     )
 
     try:
         await bot.send_message(chat_id=config.ADMIN_ID, text=order_text)
-    except Exception as e:
-        logger.error(f"Не вдалося надіслати сповіщення адміну: {e}")
-        await message.answer("⚠️ Виникла помилка під час відправки заявки. Спробуйте, будь ласка, ще раз.")
-        # State is intentionally NOT cleared here: if delivery failed, the
-        # user should be able to retry from this same step, not get stuck.
+    except TelegramAPIError:
+        logger.exception(
+            "Не вдалося надіслати заявку адміністратору. Telegram user_id=%s",
+            user.id,
+        )
+        await message.answer(
+            "⚠️ Не вдалося передати заявку адміністратору. Ваші дані поки збережені в діалозі. "
+            "Спробуйте надіслати опис ще раз трохи пізніше."
+        )
         return
 
-    await message.answer("✅ Вашу заявку успішно прийнято. Менеджер зв'яжеться з вами найближчим часом.")
+    # Clear the form as soon as delivery succeeds, so a failed confirmation
+    # message cannot cause the same order to be submitted again accidentally.
     await state.clear()
+
+    try:
+        await message.answer(
+            "✅ Вашу заявку успішно прийнято. Менеджер зв'яжеться з вами найближчим часом."
+        )
+    except TelegramAPIError:
+        logger.exception(
+            "Заявку доставлено адміністратору, але не вдалося підтвердити її користувачу. "
+            "Telegram user_id=%s",
+            user.id,
+        )
 
 
 @dp.message(OrderForm.waiting_for_service)
@@ -165,11 +314,13 @@ async def process_service_invalid(message: types.Message) -> None:
 
 async def main() -> None:
     dp.message.middleware(ThrottlingMiddleware(rate_limit=THROTTLE_SECONDS))
-    logger.info("Бот-приймач заявок успішно запущений...")
-    await dp.start_polling(bot)
+    logger.info("Бот-приймач заявок успішно запущений.")
+
+    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
 
 if __name__ == "__main__":
     if sys.platform.startswith("win"):
         asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+
     asyncio.run(main())
