@@ -47,8 +47,7 @@ THROTTLE_CLEANUP_INTERVAL = 256
 THROTTLE_EXPIRED_AFTER = 60.0
 
 # Allows common formats such as +380 99 123 45 67 and (099) 123-45-67.
-PHONE_PATTERN = re.compile(r"^\+?[0-9\s().-]+$")
-
+PHONE_PATTERN = re.compile(r"^\+?(?:\(\d+\)|\d+)(?:[ .-]?(?:\(\d+\)|\d+))*$")
 
 class OrderForm(StatesGroup):
     waiting_for_name = State()
