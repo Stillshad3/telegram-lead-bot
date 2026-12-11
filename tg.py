@@ -47,7 +47,10 @@ THROTTLE_CLEANUP_INTERVAL = 256
 THROTTLE_EXPIRED_AFTER = 60.0
 
 # Allows common formats such as +380 99 123 45 67 and (099) 123-45-67.
-PHONE_PATTERN = re.compile(r"^\+?(?:\(\d+\)|\d+)(?:[ .-]?(?:\(\d+\)|\d+))*$")
+PHONE_PATTERN = re.compile(
+    r"^\+?(?:\(\d+\)|\d+)(?:[ .-]?(?:\(\d+\)|\d+))*$"
+)
+
 
 class OrderForm(StatesGroup):
     waiting_for_name = State()
@@ -121,6 +124,21 @@ def normalize_name(value: str) -> str:
     return " ".join(value.split())
 
 
+def is_valid_name(name: str) -> bool:
+    name = normalize_name(name)
+
+    if not MIN_NAME_LENGTH <= len(name) <= MAX_NAME_LENGTH:
+        return False
+
+    if not any(char.isalpha() for char in name):
+        return False
+
+    return all(
+        char.isalpha() or char in " -'’ʼ"
+        for char in name
+    )
+
+
 def is_valid_phone(phone: str) -> bool:
     phone = phone.strip()
     if not phone or len(phone) > MAX_PHONE_LENGTH:
@@ -139,6 +157,15 @@ def is_valid_phone(phone: str) -> bool:
 
     digits_only = re.sub(r"\D", "", phone)
     return 7 <= len(digits_only) <= 15
+
+
+def is_valid_service(service: str) -> bool:
+    service = service.strip()
+
+    if not MIN_SERVICE_LENGTH <= len(service) <= MAX_SERVICE_LENGTH:
+        return False
+
+    return any(char.isalnum() for char in service)
 
 
 def user_display_name(user: types.User | None) -> str:
@@ -194,7 +221,7 @@ async def cancel_order(message: types.Message, state: FSMContext) -> None:
 async def process_name(message: types.Message, state: FSMContext) -> None:
     name = normalize_name(message.text or "")
 
-    if not MIN_NAME_LENGTH <= len(name) <= MAX_NAME_LENGTH:
+    if not is_valid_name(name):
         await message.answer(
             f"⚠️ Ім'я має містити від {MIN_NAME_LENGTH} до "
             f"{MAX_NAME_LENGTH} символів. Спробуйте ще раз:"
@@ -237,10 +264,12 @@ async def process_phone_invalid(message: types.Message) -> None:
 @dp.message(OrderForm.waiting_for_service, F.text)
 async def process_service(message: types.Message, state: FSMContext) -> None:
     service = (message.text or "").strip()
-    if not MIN_SERVICE_LENGTH <= len(service) <= MAX_SERVICE_LENGTH:
+
+    if not is_valid_service(service):
         await message.answer(
             f"⚠️ Опис має містити від {MIN_SERVICE_LENGTH} до "
-            f"{MAX_SERVICE_LENGTH} символів. Спробуйте ще раз:"
+            f"{MAX_SERVICE_LENGTH} символів та містити літери або цифри. "
+            "Спробуйте ще раз:"
         )
         return
 
